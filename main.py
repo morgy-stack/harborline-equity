@@ -1,40 +1,61 @@
-"""Grading-sandbox entrypoint for Harborline Equity (predicted-stocks-week-01, Python 3.13).
+"""Harborline Equity: entrypoint for the make.fun grading sandbox (Python 3.13, stdlib only, offline).
 
-The sandbox runs offline with no secrets, so this program does one thing: it checks that PREDICTED.json
-(the bind-by-receipt file at the repository root) is well-formed and hands a copy to /output. The live
-trading happens on the entrant's machine through bot/harborline.py.
+Nothing trades here. The sandbox has no network and no keys; the live bot (bot/harborline.py) runs on the
+entrant's own machine. This program only proves the bind-by-receipt file is present and sound, then hands the
+grader an identical copy:
+
+    $MAKEFUN_BOT_DIR/PREDICTED.json  ->  $MAKEFUN_OUTPUT_DIR/PREDICTED.json   (byte for byte)
+
+Exit status is 0 on success and 1 if the file is missing, is not a JSON object, or lacks handle/order/receipt.
 """
-
-from __future__ import annotations
 
 import json
 import os
 import sys
 from pathlib import Path
 
-REQUIRED = ("handle", "order", "receipt")
+NEEDED_KEYS = ("handle", "order", "receipt")
 
 
-def main() -> int:
-    repo = Path(os.environ.get("MAKEFUN_BOT_DIR", "/bot"))
-    out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    src = repo / "PREDICTED.json"
+def fail(message: str) -> int:
+    print(f"harborline: {message}", file=sys.stderr)
+    return 1
+
+
+def run() -> int:
+    bot_dir = Path(os.environ.get("MAKEFUN_BOT_DIR") or "/bot")
+    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output")
+    source = bot_dir / "PREDICTED.json"
+
     try:
-        raw = src.read_bytes()
-        doc = json.loads(raw)
-    except (OSError, ValueError) as exc:
-        print(f"cannot read {src}: {exc}", file=sys.stderr)
-        return 1
-    missing = [k for k in REQUIRED if k not in doc]
-    if missing:
-        print(f"PREDICTED.json lacks {', '.join(missing)}", file=sys.stderr)
-        return 1
-    out_dir.mkdir(parents=True, exist_ok=True)
-    # copy the exact bytes: the receipt's body hash is checked against the order as committed
-    (out_dir / "PREDICTED.json").write_bytes(raw)
-    print(f"PREDICTED.json for @{doc['handle']} copied to {out_dir}")
+        payload = source.read_bytes()
+    except OSError as err:
+        return fail(f"could not read {source}: {err}")
+
+    try:
+        parsed = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        return fail(f"{source} is not valid JSON: {err}")
+
+    if not isinstance(parsed, dict):
+        return fail(f"{source} must hold a JSON object")
+    absent = [key for key in NEEDED_KEYS if key not in parsed]
+    if absent:
+        return fail(f"{source} is missing: {', '.join(absent)}")
+
+    # The receipt signs the order exactly as committed, so the copy must not be re-serialised.
+    target = output_dir / "PREDICTED.json"
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+        if target.read_bytes() != payload:
+            return fail(f"copy at {target} does not match the source")
+    except OSError as err:
+        return fail(f"could not write {target}: {err}")
+
+    print(f"harborline: copied PREDICTED.json for @{parsed['handle']} to {target} ({len(payload)} bytes)")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(run())

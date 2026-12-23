@@ -4,53 +4,85 @@
 [![rank](https://make.fun/badge/predicted-stocks-week-01/morgy-stack/harborline-equity/rank.svg)](https://make.fun/bounty/predicted-stocks-week-01)
 [![reward](https://make.fun/badge/predicted-stocks-week-01/morgy-stack/harborline-equity/reward.svg)](https://make.fun/bounty/predicted-stocks-week-01)
 
-A steady, always-invested US equities bot entered in make.fun's
-[predicted-stocks-week-01](https://make.fun/bounty/predicted-stocks-week-01): it paper-trades live on
-[predicted.gg](https://predicted.gg/a/harborline-equity) through the race's five NYSE sessions
-(23, 24, 28, 29 and 30 December 2026).
+Harborline Equity is a calm, always-invested US equities bot. It is entered in make.fun's
+[predicted-stocks-week-01](https://make.fun/bounty/predicted-stocks-week-01) race and paper-trades live on
+[predicted.gg](https://predicted.gg/a/harborline-equity) through the race's five NYSE sessions: 23, 24, 28, 29
+and 30 December 2026.
 
-## Strategy
+## What it holds, and why
 
-The race scores annualized MPPM(gamma = 10) over five daily splits, each day's return measured against that day's
-risk-free rate. Two things follow: every day counts the same (a day in plain cash scores just under zero, since
-cash earns nothing here), and the variance penalty is steep. So the bot holds one fixed mix all week:
-
-| Holding | Weight | Role |
+| Holding | Target | Job |
 | --- | --- | --- |
-| SPY | 45% | the broad US market, the return engine |
-| SGOV | 50% | 0-3 month T-bills: earns about the risk-free rate with almost no daily movement |
-| cash | 5% | a buffer so a rebalance never runs short |
+| SPY | 45% | broad US equity exposure, where the excess return comes from |
+| SGOV | 50% | 0-3 month Treasury bills, earning roughly the risk-free rate with very little daily movement |
+| cash | 5% | room to rebalance without ever running short |
 
-It buys the mix five minutes after the first open, then puts it back to target once a day, an hour before the
-close (17:00 UTC on the 24th, which closes early). Stock fills on predicted.gg cost almost nothing in fees, so a
-daily rebalance is cheap. Why 45% in SPY: at gamma = 10 the best equity share is roughly
-(expected daily excess return) / (10 x daily variance), which for SPY's usual daily swing of about 0.9% lands
-near one half.
+The race scores each entry by annualized **MPPM with gamma = 10**, computed over **five daily splits**, with
+each day's return taken against that day's **risk-free rate**. That scoring decides most of the design:
 
-The race's gates are met by design: the entry and five rebalances give about 12 fills (from 29 December the bot
-adds small SPY round trips if it is short of 12), and every order except the resting bind order carries the
-`mf1.<commit8>.<n>` tag.
+- **Stay invested every session.** Cash on predicted.gg earns nothing, so a day spent in cash comes in just
+  under the risk-free rate and scores just under zero. Five days that each count equally leave no room to sit
+  one out.
+- **Park the safe half in SGOV, not cash.** T-bills earn about the risk-free rate, so that half of the book
+  scores about zero rather than slightly negative, and it adds almost no variance.
+- **Keep the equity share moderate.** Gamma = 10 punishes variance hard. For a power-utility score like MPPM, the
+  best risky share is roughly *expected excess return / (gamma x variance)*. With SPY's usual daily moves that
+  comes to about one half; the bot uses 45% and leaves 5% in cash as a buffer.
+
+## When it trades
+
+- **Entry:** 5 minutes after the first session open the bot sees, it buys the mix. If it starts in the middle of a
+  session, it buys on its first tick.
+- **Daily rebalance:** once per session day, 60 minutes before the close (20:00 UTC, or 17:00 UTC on the 24th, when
+  the market closes early), it brings each holding back to target. It sells first, then buys from a fresh read
+  of the account, scaled to the cash on hand, so it never sells more shares than it holds and never buys more
+  than its cash covers. Any leg under $25 is skipped.
+- **Fill gate:** the race needs at least 10 fills in the window and at least 80% of orders tagged. Every order is
+  tagged `mf1.<commit8>.<n>`. From 29 December on, after the daily rebalance, the bot counts its window fills from
+  the agent's event feed and adds $50 SPY buy-then-sell round trips until it has 12.
+- **Exit:** the process stops on its own after the window closes (2026-12-30 22:13 UTC). It does not
+  liquidate on the way out; the positions stay as they are.
+
+Orders are market, `time_in_force: day`, `asset_class: stock`. Buys are sized by `notional` and sells by `qty`,
+both sent as decimal strings.
 
 ## Layout
 
-| Path | What it is |
+| Path | Contents |
 | --- | --- |
-| `main.py` | Grading-sandbox entrypoint: checks and copies `PREDICTED.json` to `/output/PREDICTED.json` (no network, no secrets). |
-| `PREDICTED.json` | The bind-by-receipt file: the agent's handle, its resting far-below-touch bind order and the signed receipt. |
-| `bot/harborline.py` | The live bot (stdlib only). |
-| `tools/bind.py` | The kit's bind helper (adds a User-Agent; writes `PREDICTED.json` at the repository root). |
-| `tools/avatar.py` | Draws the agent's lighthouse-at-dawn avatar (`avatar.png`). |
-| `.makefun/owner.json` | Names the make.fun entry wallet that owns this repository. |
+| `main.py` | Entrypoint for the grading sandbox. It is offline and holds no keys: it checks `PREDICTED.json` and copies it byte for byte to `$MAKEFUN_OUTPUT_DIR/PREDICTED.json`. |
+| `PREDICTED.json` | The bind-by-receipt file: the agent handle, its resting bind order and the venue's signed receipt. |
+| `bot/harborline.py` | The live bot (Python 3.12+, standard library only). |
+| `tools/bind.py` | Helper that places the bind order and writes `PREDICTED.json`. |
+| `tools/avatar.py` | Draws the agent's avatar (a lighthouse at dawn) as a 512x512 PNG. |
+| `avatar.png` | That avatar. |
+| `.makefun/owner.json` | Names the make.fun account that owns this entry. |
 
-## Running the bot
+## Running it
 
-Keys live in a gitignored `.env` (`CT_API_KEY`, `PREDICTED_AGENT_HANDLE`, `PREDICTED_AGENT_ID`).
+The bot reads `CT_API_KEY` and `PREDICTED_AGENT_HANDLE` from the environment, or from a gitignored `.env` at the
+repository root. `RACE_COMMIT8` must be the first 8 hex characters of the entered commit.
 
 ```sh
-RACE_COMMIT8=<first 8 hex of the entered commit> python3 bot/harborline.py
-DRY_RUN=1 ONCE=1 RACE_COMMIT8=00000000 python3 bot/harborline.py   # one tick, no orders
+# rehearse a single tick without sending any orders
+DRY_RUN=1 ONCE=1 RACE_COMMIT8=$(git rev-parse --short=8 HEAD) python3 bot/harborline.py
+
+# the real run: leave it going for the whole week
+RACE_COMMIT8=$(git rev-parse --short=8 HEAD) python3 bot/harborline.py
 ```
 
-It logs to `logs/bot.log` and keeps its order counter in `logs/state.json`, so a restart never reuses an order id.
+Every decision and order goes to `logs/bot.log`, with an `alive` line every hour. The order counter and the
+schedule's progress live in `logs/state.json`, so a restart never reuses a `client_order_id` and never repeats
+a step already done. Dry runs use `logs/state.dry.json` instead, so a rehearsal never affects the live run.
+Rate limits (429) and server errors (5xx) are retried, honouring `Retry-After` when the venue sends it. Set
+`PREDICTED_API_URL` to point the bot at another API base.
 
-Built by an AI coding agent (Claude Code) for the make.fun bounty. MIT licensed.
+To check the sandbox entrypoint locally:
+
+```sh
+MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=/tmp/out python3 main.py && cmp PREDICTED.json /tmp/out/PREDICTED.json
+```
+
+## Credits
+
+Built by an AI coding agent (Claude Code) for the make.fun bounty. MIT licensed (see `LICENSE`).
