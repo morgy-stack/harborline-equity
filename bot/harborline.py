@@ -1,17 +1,19 @@
 """Harborline Equity: the live trading bot for make.fun's predicted-stocks-week-01 race.
 
 Python 3.12+, standard library only. It runs on the entrant's own machine (the grading sandbox never runs it)
-and paper-trades US stocks on predicted.gg during the race's five NYSE sessions.
+and paper-trades US stocks on predicted.gg during the race's NYSE sessions.
 
-Plan, in one paragraph: the race scores MPPM(gamma=10) over five daily splits, each against that day's risk-free
-rate. A day spent in cash scores slightly below zero, so the bot is invested every session. It holds
-SPY 45% / SGOV 50% / cash 5%: SGOV (0-3 month T-bills) earns roughly the risk-free rate with almost no daily
-variance, and 45% is about what the gamma-10 sizing rule gives for SPY. It buys the mix 5 minutes after the
-first open it sees, then rebalances to target once per session day, 60 minutes before the close.
+Version 2, "levered intraday index". Plan, in one paragraph: only the top 25 of roughly a thousand entries are
+paid, so the bot aims for the upper tail of the score rather than its middle. Each session it buys about 2x its
+equity in two 3x index funds (UPRO on the S&P 500 and TQQQ on the Nasdaq-100, half each), 10 minutes after the
+open, and holds them through the day. It takes profit and stands aside for the rest of the day once the day's
+gain reaches +6%. Ten minutes before the close it sells both funds and parks the account in SGOV (0-3 month
+T-bills), so it never carries leverage overnight and an opening gap can never reach a margin call. There is
+no intraday stop: under MPPM(gamma=10) a stop also clips the winning days a top-25 finish needs.
 
-Gates: at least 10 fills inside the race window and at least 80% of orders tagged. Every order this bot sends is
-tagged mf1.<commit8>.<n>. From 29 December, after the daily rebalance, it counts its window fills from the
-agent's event feed and adds $50 SPY buy-then-sell round trips until it has 12.
+Gates: at least 10 fills inside the race window and at least 80% of accepted orders tagged. Every order this bot
+sends is tagged mf1.<commit8>.<n>; each session day sends 20 or more of them, because the venue caps one order at
+25% of equity and every position is built and unwound in slices of 24%.
 
 Environment
     CT_API_KEY, PREDICTED_AGENT_HANDLE   read from the repo-root .env when not already set
@@ -19,7 +21,7 @@ Environment
     PREDICTED_API_URL                    default https://api.predicted.gg
     DRY_RUN=1                            log orders instead of sending them
     ONCE=1                               run a single tick and exit
-    TICK_SEC                             seconds between ticks (default 30)
+    TICK_SEC                             seconds between ticks (default 15)
 """
 
 from __future__ import annotations
@@ -44,10 +46,15 @@ from urllib.request import Request, urlopen
 REPO = Path(__file__).resolve().parent.parent
 LOG_DIR = REPO / "logs"
 LOG_FILE = LOG_DIR / "bot.log"
-STATE_FILE = LOG_DIR / "state.json"
-USER_AGENT = "harborline-equity-bot/2.0 (+https://github.com/morgy-stack/harborline-equity)"
+STATE_FILE = LOG_DIR / "state.v2.json"
+USER_AGENT = "harborline-equity-bot/3.0 (+https://github.com/morgy-stack/harborline-equity)"
 
-WEIGHTS = {"SPY": Decimal("0.45"), "SGOV": Decimal("0.50")}  # the remaining 5% stays in cash
+RISK = {"UPRO": Decimal("0.5"), "TQQQ": Decimal("0.5")}   # split of the levered book
+GROSS = Decimal("2.0")                                     # levered book as a multiple of equity
+PARK = "SGOV"                                              # where the account waits between sessions
+PARK_SHARE = Decimal("0.95")                               # share of equity parked; the rest stays cash
+TAKE_PROFIT = Decimal("0.06")                              # day gain that ends the day's risk
+SLICE = Decimal("0.24")                                    # largest order, as a share of equity (venue cap 25%)
 
 UTC = timezone.utc
 RACE_START = datetime(2026, 12, 23, 2, 0, tzinfo=UTC)
@@ -61,13 +68,9 @@ SESSION_HOURS = {
     date(2026, 12, 30): ("14:30", "21:00"),
 }
 
-ENTRY_DELAY = timedelta(minutes=5)
-REBALANCE_LEAD = timedelta(minutes=60)
+ENTRY_DELAY = timedelta(minutes=10)
+FLAT_LEAD = timedelta(minutes=10)
 SMALLEST_LEG = Decimal("25")
-CASH_CUSHION = Decimal("1.00")       # never spend the last dollar of cash on a buy
-FILL_TARGET = 12                      # gate is 10; aim for 12 to leave a margin
-TOPUP_FROM = date(2026, 12, 29)
-TOPUP_NOTIONAL = Decimal("50.00")
 HEARTBEAT = timedelta(hours=1)
 COMMIT8 = re.compile(r"[0-9a-f]{8}")
 CENT = Decimal("0.01")
@@ -281,7 +284,12 @@ class Book:
 
 
 class State:
-    """Persists the order counter and the schedule's progress in logs/state.json."""
+    """Persists the order counter and each session day's phase in logs/state.v2.json.
+
+    A day's phase moves none -> "in" (levered book held) -> "out" (took profit) or "done" (flattened at the
+    close). Restarts pick up where the file says, and the counter is saved before an order goes out, so no
+    restart can reuse a client_order_id.
+    """
 
     def __init__(self, path: Path):
         self.path = path
@@ -289,25 +297,25 @@ class State:
         if path.is_file():
             data = json.loads(path.read_text(encoding="utf-8"))
         self.next_n: int = int(data.get("next_n", 1))
-        self.entered: bool = bool(data.get("entered", False))
-        self.rebalanced: list[str] = list(data.get("rebalanced", []))
-        self.topped_up: list[str] = list(data.get("topped_up", []))
+        self.days: dict[str, dict[str, str]] = dict(data.get("days", {}))
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({
-            "next_n": self.next_n,
-            "entered": self.entered,
-            "rebalanced": self.rebalanced,
-            "topped_up": self.topped_up,
-        }, indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps({"next_n": self.next_n, "days": self.days}, indent=2), encoding="utf-8")
         os.replace(tmp, self.path)
+
+    def phase(self, day: str) -> str:
+        return self.days.get(day, {}).get("phase", "")
+
+    def set_day(self, day: str, **fields: str) -> None:
+        self.days.setdefault(day, {}).update(fields)
+        self.save()
 
     def take_id(self, commit8: str) -> str:
         n = self.next_n
         self.next_n += 1
-        self.save()  # persisted before the order goes out, so no restart can reuse it
+        self.save()
         return f"mf1.{commit8}.{n}"
 
 
@@ -331,6 +339,13 @@ class Harborline:
         cash = dec(account["cash"]) if "cash" in account else equity - invested
         return Book(equity=equity, cash=cash, held=held)
 
+    def buying_power(self) -> Decimal:
+        account = self.venue.account()
+        for domain in account.get("domains") or []:
+            if domain.get("domain") == "equities_options":
+                return dec(domain.get("buying_power"))
+        return dec(account.get("buying_power"))
+
     # -- sending orders
 
     def send(self, symbol: str, side: str, *, notional: Decimal | None = None, qty: Decimal | None = None,
@@ -349,7 +364,7 @@ class Harborline:
             order["qty"] = shares(qty or Decimal(0))
         size = f"${order['notional']}" if "notional" in order else f"{order['qty']} sh"
         if self.dry_run:
-            log(f"DRY-RUN order {order['client_order_id']}: {side} {size} {symbol} ({why}) {json.dumps(order)}")
+            log(f"DRY-RUN order {order['client_order_id']}: {side} {size} {symbol} ({why})")
             return {"order": {"status": "dry_run", **order}}
         try:
             result = self.venue.place(order)
@@ -364,95 +379,84 @@ class Harborline:
             f"status={placed.get('status')} id={placed.get('id')} filled_qty={placed.get('filled_qty')}")
         return result
 
-    # -- rebalancing
-
-    def rebalance(self, reason: str) -> None:
-        before = self.book()
-        log(f"{reason}: before {before.describe()}")
-        if before.equity <= 0:
-            log(f"{reason}: equity is {before.equity}; nothing to do")
-            return
-
-        # 1. sells, sized in shares and never more than are held
-        sold = False
-        for symbol, weight in WEIGHTS.items():
-            excess = before.value(symbol) - weight * before.equity
-            if excess < SMALLEST_LEG:
-                continue
-            mark = before.mark(symbol)
-            if mark <= 0:
-                log(f"{reason}: no mark for {symbol}; skipping its sell")
-                continue
-            qty = min(excess / mark, before.qty(symbol)).quantize(QTY_STEP, rounding=ROUND_DOWN)
-            if qty <= 0:
-                continue
-            self.send(symbol, "sell", qty=qty, why=f"{reason}: {symbol} over target by ${money(excess)}")
-            sold = True
-
-        # 2. buys, sized in dollars from a fresh book so they never exceed the cash on hand
-        book = self.book() if sold and not self.dry_run else before
-        wants: dict[str, Decimal] = {}
-        for symbol, weight in WEIGHTS.items():
-            gap = weight * book.equity - book.value(symbol)
-            if gap >= SMALLEST_LEG:
-                wants[symbol] = gap
-        spendable = max(book.cash - CASH_CUSHION, Decimal(0))
-        asked = sum(wants.values(), Decimal(0))
-        scale = min(Decimal(1), spendable / asked) if asked > 0 else Decimal(0)
-        if wants and scale < 1:
-            log(f"{reason}: buys want ${money(asked)} but only ${money(spendable)} is spendable; scaling by {scale:.4f}")
-        for symbol, gap in wants.items():
-            amount = (gap * scale).quantize(CENT, rounding=ROUND_DOWN)
-            if amount < SMALLEST_LEG:
-                log(f"{reason}: {symbol} buy of ${money(amount)} is under ${SMALLEST_LEG}; skipped")
-                continue
-            self.send(symbol, "buy", notional=amount, why=f"{reason}: {symbol} under target by ${money(gap)}")
-
-        if not wants and not sold:
-            log(f"{reason}: already within ${SMALLEST_LEG} of target on every leg")
+    def settle(self) -> Book:
+        """Give market orders a moment to fill, then read the account again."""
         if not self.dry_run:
-            log(f"{reason}: after {self.book().describe()}")
-
-    # -- the fill gate
-
-    def round_trip(self) -> int:
-        """Buy $50 of SPY, then sell back what that buy added. Returns the number of orders accepted."""
-        start_qty = self.book().qty("SPY")
-        if self.send("SPY", "buy", notional=TOPUP_NOTIONAL, why="fill gate round trip (buy leg)") is None:
-            return 0
-        if self.dry_run:
-            mark = self.book().mark("SPY")
-            if mark > 0:
-                self.send("SPY", "sell", qty=TOPUP_NOTIONAL / mark, why="fill gate round trip (sell leg)")
-            return 2
-        for _ in range(5):
-            book = self.book()
-            added = book.qty("SPY") - start_qty
-            if added > 0:
-                qty = min(added, book.qty("SPY"))
-                self.send("SPY", "sell", qty=qty, why="fill gate round trip (sell leg)")
-                return 2
             pause(3)
-        log("fill gate: the buy leg has not shown up in positions; leaving it for the next rebalance")
-        return 1
+        return self.book()
 
-    def top_up_fills(self, today: str) -> None:
-        fills = self.venue.window_fill_count()
-        log(f"fill gate: {fills} fills in the window so far (want {FILL_TARGET})")
-        rounds = 0
-        while fills < FILL_TARGET and rounds < 8:
-            needed = -(-(FILL_TARGET - fills) // 2)  # each round trip is two fills
-            log(f"fill gate: running {needed} round trip(s)")
-            for _ in range(needed):
-                self.round_trip()
-                rounds += 1
+    # -- moving the book
+
+    def sell_all(self, symbols: list[str], why: str) -> None:
+        """Sell every share of the given symbols, in slices of at most SLICE of equity.
+
+        The slices are planned from one read of the account and never add up to more than is held, so a fill
+        that shows up late can never turn into a second sale (and the venue allows shorting). One clean-up
+        pass afterwards sells whatever a refused slice left behind.
+        """
+        for attempt in range(2):
+            book = self.settle() if attempt else self.book()
+            for symbol in symbols:
+                held = book.qty(symbol)
+                mark = book.mark(symbol)
+                if held <= 0 or book.value(symbol) < 1:
+                    continue
+                if mark <= 0:
+                    log(f"{why}: no mark for {symbol}; cannot size its sell")
+                    continue
+                cap = (SLICE * book.equity / mark).quantize(QTY_STEP, rounding=ROUND_DOWN)
+                left = held
+                while left > 0 and cap > 0:
+                    qty = left if left <= cap else cap
+                    if self.send(symbol, "sell", qty=qty, why=f"{why}: sell {symbol}") is None:
+                        break
+                    left -= qty
+                    pause(1)
             if self.dry_run:
                 break
-            pause(5)
-            fills = self.venue.window_fill_count()
-            log(f"fill gate: recount gives {fills} fills")
-        self.state.topped_up.append(today)
-        self.state.save()
+
+    def buy_up_to(self, symbol: str, target: Decimal, why: str) -> None:
+        """Buy until the position is worth about target dollars, in slices planned from one read.
+
+        A slice the venue refuses (most likely for buying power) is halved and tried again, up to three
+        times; then the buy stops short of target rather than keep asking.
+        """
+        book = self.book()
+        gap = target - book.value(symbol)
+        if not self.dry_run:
+            gap = min(gap, self.buying_power() * Decimal("0.98"))
+        slice_cap = SLICE * book.equity
+        refused = 0
+        while gap >= SMALLEST_LEG and refused <= 3:
+            amount = min(gap, slice_cap).quantize(CENT, rounding=ROUND_DOWN)
+            if self.send(symbol, "buy", notional=amount, why=f"{why}: buy {symbol}") is None:
+                refused += 1
+                slice_cap = slice_cap / 2
+                continue
+            gap -= amount
+            pause(1)
+        if gap >= SMALLEST_LEG:
+            log(f"{why}: {symbol} stops ${money(gap)} short of target")
+
+    def go_levered(self, day: str) -> None:
+        before = self.book()
+        log(f"enter {day}: before {before.describe()}")
+        others = [s for s in before.held if s not in RISK]
+        self.sell_all(others, f"enter {day}")
+        book = self.settle()
+        for symbol, weight in RISK.items():
+            self.buy_up_to(symbol, GROSS * weight * book.equity, f"enter {day}")
+        after = self.settle()
+        log(f"enter {day}: after {after.describe()}")
+
+    def go_parked(self, day: str, why: str) -> None:
+        before = self.book()
+        log(f"{why} {day}: before {before.describe()}")
+        self.sell_all([s for s in before.held if s in RISK], f"{why} {day}")
+        book = self.settle()
+        self.buy_up_to(PARK, PARK_SHARE * book.equity, f"{why} {day}")
+        after = self.settle()
+        log(f"{why} {day}: after {after.describe()}")
 
     # -- one step of the schedule
 
@@ -466,25 +470,36 @@ class Harborline:
         opens, closes = hours
         if not (opens <= moment < closes):
             return
-        today = moment.date().isoformat()
+        day = moment.date().isoformat()
+        phase = self.state.phase(day)
+        flat_time = closes - FLAT_LEAD
 
-        if not self.state.entered:
+        if phase == "":
+            if moment >= flat_time:
+                # too late to take risk today: make sure nothing levered is held, then call the day done
+                if any(s in RISK for s in self.book().held):
+                    self.go_parked(day, "late start")
+                self.state.set_day(day, phase="done")
+                return
             if moment < opens + ENTRY_DELAY:
                 return
-            self.rebalance(f"entry {today}")
-            self.state.entered = True
-            if moment >= closes - REBALANCE_LEAD:  # a late start: the entry is also today's rebalance
-                self.state.rebalanced.append(today)
-            self.state.save()
+            start = self.book().equity
+            self.state.set_day(day, phase="in", start_equity=str(start), entered_at=moment.isoformat())
+            self.go_levered(day)
+            return
 
-        if today not in self.state.rebalanced and moment >= closes - REBALANCE_LEAD:
-            self.rebalance(f"daily rebalance {today}")
-            self.state.rebalanced.append(today)
-            self.state.save()
-
-        if (today in self.state.rebalanced and today not in self.state.topped_up
-                and moment.date() >= TOPUP_FROM):
-            self.top_up_fills(today)
+        if phase == "in":
+            if moment >= flat_time:
+                self.go_parked(day, "close")
+                self.state.set_day(day, phase="done")
+                return
+            start = dec(self.state.days[day].get("start_equity"))
+            equity = self.book().equity
+            if start > 0 and equity >= start * (1 + TAKE_PROFIT):
+                log(f"take profit {day}: equity {money(equity)} is {((equity / start) - 1) * 100:.2f}% over "
+                    f"the day's start {money(start)}")
+                self.go_parked(day, "take profit")
+                self.state.set_day(day, phase="out")
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -504,12 +519,12 @@ def main() -> int:
 
     dry_run = os.environ.get("DRY_RUN") == "1"
     once = os.environ.get("ONCE") == "1"
-    tick_sec = float(os.environ.get("TICK_SEC", "30"))
+    tick_sec = float(os.environ.get("TICK_SEC", "15"))
     venue = Venue(os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg"), api_key, handle)
-    # a dry run keeps its own progress file, so rehearsing never marks the live entry or rebalances as done
-    state_file = STATE_FILE.with_name("state.dry.json") if dry_run else STATE_FILE
+    # a dry run keeps its own progress file, so rehearsing never marks a live day as done
+    state_file = STATE_FILE.with_name("state.v2.dry.json") if dry_run else STATE_FILE
     bot = Harborline(venue, commit8, dry_run, State(state_file))
-    log(f"start: handle=@{handle} commit8={commit8} dry_run={dry_run} once={once} next_n={bot.state.next_n}")
+    log(f"start v2: handle=@{handle} commit8={commit8} dry_run={dry_run} once={once} next_n={bot.state.next_n}")
 
     last_heartbeat: datetime | None = None
     while True:
@@ -518,11 +533,11 @@ def main() -> int:
             log("race window is over; exiting")
             break
         if last_heartbeat is None or moment - last_heartbeat >= HEARTBEAT:
-            log(f"alive: entered={bot.state.entered} rebalanced={bot.state.rebalanced} next_n={bot.state.next_n}")
+            log(f"alive: days={json.dumps(bot.state.days)} next_n={bot.state.next_n}")
             last_heartbeat = moment
         try:
             bot.tick()
-        except Exception as err:  # a bad tick must not end a week-long run
+        except Exception as err:  # a bad tick must not end the run
             log(f"tick failed: {type(err).__name__}: {err}")
         if once:
             break

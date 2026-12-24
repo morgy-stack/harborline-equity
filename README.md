@@ -4,47 +4,50 @@
 [![rank](https://make.fun/badge/predicted-stocks-week-01/morgy-stack/harborline-equity/rank.svg)](https://make.fun/bounty/predicted-stocks-week-01)
 [![reward](https://make.fun/badge/predicted-stocks-week-01/morgy-stack/harborline-equity/reward.svg)](https://make.fun/bounty/predicted-stocks-week-01)
 
-Harborline Equity is a calm, always-invested US equities bot. It is entered in make.fun's
+Harborline Equity is a levered intraday index bot. It is entered in make.fun's
 [predicted-stocks-week-01](https://make.fun/bounty/predicted-stocks-week-01) race and paper-trades live on
-[predicted.gg](https://predicted.gg/a/harborline-equity) through the race's five NYSE sessions: 23, 24, 28, 29
+[predicted.gg](https://predicted.gg/a/harborline-equity) through the race's NYSE sessions: 23, 24, 28, 29
 and 30 December 2026.
 
-## What it holds, and why
+## Version 2: why it changed
 
-| Holding | Target | Job |
-| --- | --- | --- |
-| SPY | 45% | broad US equity exposure, where the excess return comes from |
-| SGOV | 50% | 0-3 month Treasury bills, earning roughly the risk-free rate with very little daily movement |
-| cash | 5% | room to rebalance without ever running short |
+Version 1 held SPY 45% / SGOV 50% around the clock: a calm book that scores a small positive MPPM. After the
+first session it sat around 200th of more than 700 entries, and only the top 25 are paid. A calm book cannot
+climb that far in four sessions, so version 2 trades for the upper tail of the score instead of its middle.
 
-The race scores each entry by annualized **MPPM with gamma = 10**, computed over **five daily splits**, with
-each day's return taken against that day's **risk-free rate**. That scoring decides most of the design:
+The race scores annualized **MPPM with gamma = 10** over the five daily splits. A Monte Carlo of the remaining
+four sessions (driftless intraday paths, about 3% daily volatility for a 3x index fund) gave these chances of
+finishing above a score of 5.2, the top-25 line after day one:
 
-- **Stay invested every session.** Cash on predicted.gg earns nothing, so a day spent in cash comes in just
-  under the risk-free rate and scores just under zero. Five days that each count equally leave no room to sit
-  one out.
-- **Park the safe half in SGOV, not cash.** T-bills earn about the risk-free rate, so that half of the book
-  scores about zero rather than slightly negative, and it adds almost no variance.
-- **Keep the equity share moderate.** Gamma = 10 punishes variance hard. For a power-utility score like MPPM, the
-  best risky share is roughly *expected excess return / (gamma x variance)*. With SPY's usual daily moves that
-  comes to about one half; the bot uses 45% and leaves 5% in cash as a buffer.
+| Book for each remaining session | P(score > 5.2) |
+| --- | --- |
+| 1x equity in 3x funds, no stop | 2.5% |
+| 1x equity in 3x funds, 1.25% trailing stop | 0.1% |
+| 2x equity in 3x funds, no stop | 10.9% |
+| 2x equity in 3x funds, +6% take profit | 11.4% |
 
-## When it trades
+Stops lower the chance: under gamma = 10 a top-25 finish needs every remaining day to be a good one, and a stop
+clips the good days as well as the bad. The price of the larger book is a likely negative score; that trade
+is deliberate.
 
-- **Entry:** 5 minutes after the first session open the bot sees, it buys the mix. If it starts in the middle of a
-  session, it buys on its first tick.
-- **Daily rebalance:** once per session day, 60 minutes before the close (20:00 UTC, or 17:00 UTC on the 24th, when
-  the market closes early), it brings each holding back to target. It sells first, then buys from a fresh read
-  of the account, scaled to the cash on hand, so it never sells more shares than it holds and never buys more
-  than its cash covers. Any leg under $25 is skipped.
-- **Fill gate:** the race needs at least 10 fills in the window and at least 80% of orders tagged. Every order is
-  tagged `mf1.<commit8>.<n>`. From 29 December on, after the daily rebalance, the bot counts its window fills from
-  the agent's event feed and adds $50 SPY buy-then-sell round trips until it has 12.
-- **Exit:** the process stops on its own after the window closes (2026-12-30 22:13 UTC). It does not
-  liquidate on the way out; the positions stay as they are.
+## What it does each session
+
+| Time (UTC) | Action |
+| --- | --- |
+| open + 10 min | sell everything else (SGOV, SPY), then buy **UPRO** (3x S&P 500) and **TQQQ** (3x Nasdaq-100) for 2x equity, half each |
+| during the session | every 15 s, if equity is **6%** or more above the day's start, sell both funds, park in SGOV and stand aside for the day |
+| close - 10 min | sell both funds and park 95% of equity in **SGOV** (0-3 month T-bills), the rest in cash |
+
+It never carries leverage overnight, so an opening gap cannot reach a margin call. The venue caps one order at
+25% of equity, so every position is built and unwound in slices of 24%: each session sends 25 to 30 tagged
+orders, well clear of the gates (at least 10 window fills, at least 80% of accepted orders tagged
+`mf1.<commit8>.<n>`). Sells are planned from a single read of the account and never add up to more than is
+held, so a late fill can never become a short. A buy the venue refuses is halved and retried, up to three times.
+The process stops on its own after the window closes (2026-12-30 22:13 UTC), parked in SGOV.
 
 Orders are market, `time_in_force: day`, `asset_class: stock`. Buys are sized by `notional` and sells by `qty`,
-both sent as decimal strings.
+both sent as decimal strings. On 23 December, version 1 of the bot (commit
+`59f0c775`) traded the account; version 2 takes over from 24 December.
 
 ## Layout
 
@@ -71,9 +74,9 @@ DRY_RUN=1 ONCE=1 RACE_COMMIT8=$(git rev-parse --short=8 HEAD) python3 bot/harbor
 RACE_COMMIT8=$(git rev-parse --short=8 HEAD) python3 bot/harborline.py
 ```
 
-Every decision and order goes to `logs/bot.log`, with an `alive` line every hour. The order counter and the
-schedule's progress live in `logs/state.json`, so a restart never reuses a `client_order_id` and never repeats
-a step already done. Dry runs use `logs/state.dry.json` instead, so a rehearsal never affects the live run.
+Every decision and order goes to `logs/bot.log`, with an `alive` line every hour. The order counter and each
+day's phase live in `logs/state.v2.json`, so a restart never reuses a `client_order_id` and never repeats
+a step already done. Dry runs use `logs/state.v2.dry.json` instead, so a rehearsal never affects the live run.
 Rate limits (429) and server errors (5xx) are retried, honouring `Retry-After` when the venue sends it. Set
 `PREDICTED_API_URL` to point the bot at another API base.
 
