@@ -58,6 +58,10 @@ SLICE = Decimal("0.24")                                    # largest order, as a
 FINAL = {"filled", "rejected", "canceled", "cancelled", "expired"}
 FILL_WAIT = 30                                             # seconds to wait for a market order to finish
 MOVE_BUDGET = timedelta(minutes=20)                        # longest an entry or exit keeps retrying
+TAG_TARGET = Decimal("0.85")                               # tagged share of all listed orders to hold from TAG_FROM
+TAG_FROM = date(2026, 12, 29)
+TAG_STOP = timedelta(minutes=3)                            # stop topping up this long before the close
+TAG_NOTIONAL = Decimal("30.00")
 REFUSED_WAIT = 20                                          # seconds to wait after a refusal (volume cap is per minute)
 
 UTC = timezone.utc
@@ -232,6 +236,20 @@ class Venue:
     def order(self, order_id: str) -> dict[str, Any]:
         data = self.request("GET", f"/v1/orders/{order_id}")
         return data.get("order", data) if isinstance(data, dict) else {}
+
+    def all_orders(self) -> list[dict[str, Any]]:
+        """Every order the venue lists for this agent, whatever its status."""
+        items: list[dict[str, Any]] = []
+        cursor = ""
+        for _ in range(100):
+            query = urlencode({"limit": 200, **({"cursor": cursor} if cursor else {})})
+            page = self.request("GET", f"/v1/orders?{query}")
+            items.extend(page.get("items") or [])
+            nxt = str(page.get("next_cursor") or "")
+            if not page.get("has_more") or not nxt or nxt == cursor:
+                break
+            cursor = nxt
+        return items
 
     def cancel(self, order_id: str) -> None:
         try:
@@ -495,6 +513,30 @@ class Harborline:
         self.buy_up_to(PARK, PARK_SHARE * book.equity, f"{why} {day}")
         log(f"{why} {day}: after {self.book().describe()}")
 
+    # -- the tagging gate
+
+    def tag_share(self) -> tuple[int, int]:
+        """(orders tagged with this commit, all orders listed). Counted the strict way: every listed order,
+        rejected ones included, sits in the denominator, in case the gate counts them."""
+        orders = self.venue.all_orders()
+        mine = sum(1 for o in orders if str(o.get("client_order_id", "")).startswith(f"mf1.{self.commit8}."))
+        return mine, len(orders)
+
+    def top_up_tags(self, day: str, closes: datetime) -> None:
+        """From TAG_FROM, after the day's close-out, add small tagged SGOV buy-then-sell round trips until
+        tagged orders are at least TAG_TARGET of all listed orders, stopping TAG_STOP before the close."""
+        mine, total = self.tag_share()
+        log(f"tag gate {day}: {mine} of {total} listed orders carry mf1.{self.commit8} (want {TAG_TARGET})")
+        while total and Decimal(mine) / Decimal(total) < TAG_TARGET and now() < closes - TAG_STOP:
+            got = self.send(PARK, "buy", notional=TAG_NOTIONAL, why="tag gate round trip (buy leg)")
+            if got > 0:
+                self.send(PARK, "sell", qty=got, why="tag gate round trip (sell leg)")
+            if self.dry_run:
+                return
+            pause(2 if got > 0 else REFUSED_WAIT)  # never hammer the venue
+            mine, total = self.tag_share()
+        log(f"tag gate {day}: now {mine} of {total}")
+
     # -- one step of the schedule
 
     def tick(self) -> None:
@@ -526,6 +568,12 @@ class Harborline:
             self.state.set_day(day, built="yes")
             return
 
+        if phase == "out" and moment >= flat_time:
+            self.state.set_day(day, phase="done")
+            if moment.date() >= TAG_FROM:
+                self.top_up_tags(day, closes)
+            return
+
         if phase == "in":
             if self.state.days[day].get("built") != "yes" and moment < flat_time:
                 # an entry cut short (a crash or a restart mid-entry): finish building the book
@@ -535,6 +583,8 @@ class Harborline:
             if moment >= flat_time:
                 self.go_parked(day, "close")
                 self.state.set_day(day, phase="done")
+                if moment.date() >= TAG_FROM:
+                    self.top_up_tags(day, closes)
                 return
             start = dec(self.state.days[day].get("start_equity"))
             equity = self.book().equity

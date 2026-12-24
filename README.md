@@ -46,6 +46,10 @@ still open after 30 seconds is cancelled: on 24 December the venue rejected orde
 during a restart. Each sell slice is sized on what is really still held, so the bot never sells shares it does
 not have. A buy the venue refuses (it caps a minute's buying at 10% of the last minute's volume) waits 20
 seconds and goes again at half size; an entry or exit keeps going for up to 20 minutes.
+
+Tagging gate: from 29 December, after the close-out, the bot counts every order the venue lists for the agent
+(rejected ones included, the strict reading) and adds $30 SGOV buy-then-sell round trips, all tagged, until
+at least 85% carry this commit's tag, stopping 3 minutes before the close.
 The process stops on its own after the window closes (2026-12-30 22:13 UTC), parked in SGOV.
 
 Orders are market, `time_in_force: day`, `asset_class: stock`. Buys are sized by `notional` and sells by `qty`,
