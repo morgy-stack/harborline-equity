@@ -41,8 +41,11 @@ is deliberate.
 It never carries leverage overnight, so an opening gap cannot reach a margin call. The venue caps one order at
 25% of equity, so every position is built and unwound in slices of 24%: each session sends 25 to 30 tagged
 orders, well clear of the gates (at least 10 window fills, at least 80% of accepted orders tagged
-`mf1.<commit8>.<n>`). Sells are planned from a single read of the account and never add up to more than is
-held, so a late fill can never become a short. A buy the venue refuses is halved and retried, up to three times.
+`mf1.<commit8>.<n>`). Every order is followed until it is final (filled, rejected, cancelled or expired), and one
+still open after 30 seconds is cancelled: on 24 December the venue rejected orders it had already accepted,
+during a restart. Each sell slice is sized on what is really still held, so the bot never sells shares it does
+not have. A buy the venue refuses (it caps a minute's buying at 10% of the last minute's volume) waits 20
+seconds and goes again at half size; an entry or exit keeps going for up to 20 minutes.
 The process stops on its own after the window closes (2026-12-30 22:13 UTC), parked in SGOV.
 
 Orders are market, `time_in_force: day`, `asset_class: stock`. Buys are sized by `notional` and sells by `qty`,

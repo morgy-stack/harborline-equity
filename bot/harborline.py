@@ -55,6 +55,10 @@ PARK = "SGOV"                                              # where the account w
 PARK_SHARE = Decimal("0.95")                               # share of equity parked; the rest stays cash
 TAKE_PROFIT = Decimal("0.06")                              # day gain that ends the day's risk
 SLICE = Decimal("0.24")                                    # largest order, as a share of equity (venue cap 25%)
+FINAL = {"filled", "rejected", "canceled", "cancelled", "expired"}
+FILL_WAIT = 30                                             # seconds to wait for a market order to finish
+MOVE_BUDGET = timedelta(minutes=20)                        # longest an entry or exit keeps retrying
+REFUSED_WAIT = 20                                          # seconds to wait after a refusal (volume cap is per minute)
 
 UTC = timezone.utc
 RACE_START = datetime(2026, 12, 23, 2, 0, tzinfo=UTC)
@@ -225,6 +229,16 @@ class Venue:
     def place(self, order: dict[str, Any]) -> dict[str, Any]:
         return self.request("POST", "/v1/orders", order)
 
+    def order(self, order_id: str) -> dict[str, Any]:
+        data = self.request("GET", f"/v1/orders/{order_id}")
+        return data.get("order", data) if isinstance(data, dict) else {}
+
+    def cancel(self, order_id: str) -> None:
+        try:
+            self.request("DELETE", f"/v1/orders/{order_id}")
+        except VenueError as err:  # already final (filled or rejected): nothing to cancel
+            log(f"cancel {order_id}: {err}")
+
     def window_fill_count(self) -> int:
         """Fills (full and partial) of this agent whose payload.created_at falls inside the race window."""
         seen: set[str] = set()
@@ -349,7 +363,14 @@ class Harborline:
     # -- sending orders
 
     def send(self, symbol: str, side: str, *, notional: Decimal | None = None, qty: Decimal | None = None,
-             why: str) -> dict[str, Any] | None:
+             why: str) -> Decimal:
+        """Send one tagged market order and wait until it is final. Returns the quantity that filled.
+
+        Accepted is not filled: the venue can still reject an accepted order (it did on 24 December, during a
+        venue restart). So every order is followed until it is filled, rejected, cancelled or expired; one
+        still open after FILL_WAIT seconds is cancelled and followed to its end. Nothing downstream ever acts
+        on an order whose outcome it does not know.
+        """
         order: dict[str, Any] = {
             "client_order_id": self.state.take_id(self.commit8),
             "symbol": symbol,
@@ -363,100 +384,116 @@ class Harborline:
         else:
             order["qty"] = shares(qty or Decimal(0))
         size = f"${order['notional']}" if "notional" in order else f"{order['qty']} sh"
+        tag = order["client_order_id"]
         if self.dry_run:
-            log(f"DRY-RUN order {order['client_order_id']}: {side} {size} {symbol} ({why})")
-            return {"order": {"status": "dry_run", **order}}
+            log(f"DRY-RUN order {tag}: {side} {size} {symbol} ({why})")
+            return Decimal(0)
         try:
             result = self.venue.place(order)
         except VenueError as err:
-            if err.status == 409:
-                log(f"order {order['client_order_id']} already on file at the venue (409); treating as sent")
-                return {"order": order}
-            log(f"order {order['client_order_id']} rejected: {err}")
-            return None
+            log(f"order {tag} refused: {err}")
+            return Decimal(0)
         placed = result.get("order", result) if isinstance(result, dict) else {}
-        log(f"order {order['client_order_id']}: {side} {size} {symbol} ({why}) -> "
-            f"status={placed.get('status')} id={placed.get('id')} filled_qty={placed.get('filled_qty')}")
-        return result
+        order_id = placed.get("id")
+        log(f"order {tag}: {side} {size} {symbol} ({why}) -> status={placed.get('status')} id={order_id}")
+        if not order_id:
+            log(f"order {tag}: no order id came back; treating it as not filled")
+            return Decimal(0)
+        final = self.follow(order_id)
+        if final.get("status") not in FINAL:
+            log(f"order {tag}: still {final.get('status')} after {FILL_WAIT}s; cancelling")
+            self.venue.cancel(order_id)
+            final = self.follow(order_id, wait=15)
+        filled = dec(final.get("filled_qty"))
+        log(f"order {tag}: final status={final.get('status')} filled_qty={filled} "
+            f"avg={final.get('avg_fill_price')} reason={final.get('reason') or ''}")
+        return filled
 
-    def settle(self) -> Book:
-        """Give market orders a moment to fill, then read the account again."""
-        if not self.dry_run:
-            pause(3)
-        return self.book()
+    def follow(self, order_id: str, wait: int = FILL_WAIT) -> dict[str, Any]:
+        final: dict[str, Any] = {}
+        for _ in range(wait):
+            final = self.venue.order(order_id)
+            if final.get("status") in FINAL:
+                break
+            pause(1)
+        return final
 
     # -- moving the book
 
     def sell_all(self, symbols: list[str], why: str) -> None:
-        """Sell every share of the given symbols, in slices of at most SLICE of equity.
+        """Sell every share of the given symbols, one slice (at most SLICE of equity) at a time.
 
-        The slices are planned from one read of the account and never add up to more than is held, so a fill
-        that shows up late can never turn into a second sale (and the venue allows shorting). One clean-up
-        pass afterwards sells whatever a refused slice left behind.
+        Each slice is followed to its end before the account is read again, so the next slice is sized on
+        what is really still held and the bot never sells shares it does not have (the venue allows shorts).
         """
-        for attempt in range(2):
-            book = self.settle() if attempt else self.book()
-            for symbol in symbols:
+        deadline = now() + MOVE_BUDGET
+        for symbol in symbols:
+            while now() < deadline:
+                book = self.book()
                 held = book.qty(symbol)
                 mark = book.mark(symbol)
                 if held <= 0 or book.value(symbol) < 1:
-                    continue
+                    break
                 if mark <= 0:
                     log(f"{why}: no mark for {symbol}; cannot size its sell")
-                    continue
+                    break
                 cap = (SLICE * book.equity / mark).quantize(QTY_STEP, rounding=ROUND_DOWN)
-                left = held
-                while left > 0 and cap > 0:
-                    qty = left if left <= cap else cap
-                    if self.send(symbol, "sell", qty=qty, why=f"{why}: sell {symbol}") is None:
+                qty = held if held <= cap else cap
+                if self.send(symbol, "sell", qty=qty, why=f"{why}: sell {symbol}") <= 0:
+                    if self.dry_run:
                         break
-                    left -= qty
-                    pause(1)
-            if self.dry_run:
-                break
+                    pause(REFUSED_WAIT)
+                if self.dry_run:
+                    break
+            else:
+                log(f"{why}: gave up selling {symbol} after {MOVE_BUDGET}")
 
     def buy_up_to(self, symbol: str, target: Decimal, why: str) -> None:
-        """Buy until the position is worth about target dollars, in slices planned from one read.
+        """Buy until the position is worth about target dollars, one slice at a time.
 
-        A slice the venue refuses (most likely for buying power) is halved and tried again, up to three
-        times; then the buy stops short of target rather than keep asking.
+        A refused or unfilled slice (the venue caps a minute's buying at 10% of the last minute's volume)
+        waits REFUSED_WAIT seconds and goes again at half size, back up to full size after a fill.
         """
-        book = self.book()
-        gap = target - book.value(symbol)
-        if not self.dry_run:
-            gap = min(gap, self.buying_power() * Decimal("0.98"))
-        slice_cap = SLICE * book.equity
-        refused = 0
-        while gap >= SMALLEST_LEG and refused <= 3:
-            amount = min(gap, slice_cap).quantize(CENT, rounding=ROUND_DOWN)
-            if self.send(symbol, "buy", notional=amount, why=f"{why}: buy {symbol}") is None:
-                refused += 1
-                slice_cap = slice_cap / 2
-                continue
-            gap -= amount
-            pause(1)
-        if gap >= SMALLEST_LEG:
-            log(f"{why}: {symbol} stops ${money(gap)} short of target")
+        deadline = now() + MOVE_BUDGET
+        shrink = 0
+        while now() < deadline:
+            book = self.book()
+            gap = target - book.value(symbol)
+            amount = min(gap, SLICE * book.equity / (2 ** shrink))
+            if not self.dry_run:
+                amount = min(amount, self.buying_power() * Decimal("0.98"))
+            amount = amount.quantize(CENT, rounding=ROUND_DOWN)
+            if gap < SMALLEST_LEG:
+                return
+            if amount < SMALLEST_LEG:
+                log(f"{why}: buying power is spent; {symbol} stops ${money(gap)} short of target")
+                return
+            filled = self.send(symbol, "buy", notional=amount, why=f"{why}: buy {symbol}")
+            if self.dry_run:
+                return
+            if filled > 0:
+                shrink = 0
+            else:
+                shrink = min(shrink + 1, 4)
+                pause(REFUSED_WAIT)
+        log(f"{why}: {symbol} still short of target after {MOVE_BUDGET}")
 
     def go_levered(self, day: str) -> None:
         before = self.book()
         log(f"enter {day}: before {before.describe()}")
-        others = [s for s in before.held if s not in RISK]
-        self.sell_all(others, f"enter {day}")
-        book = self.settle()
+        self.sell_all([s for s in before.held if s not in RISK], f"enter {day}")
+        book = self.book()
         for symbol, weight in RISK.items():
             self.buy_up_to(symbol, GROSS * weight * book.equity, f"enter {day}")
-        after = self.settle()
-        log(f"enter {day}: after {after.describe()}")
+        log(f"enter {day}: after {self.book().describe()}")
 
     def go_parked(self, day: str, why: str) -> None:
         before = self.book()
         log(f"{why} {day}: before {before.describe()}")
         self.sell_all([s for s in before.held if s in RISK], f"{why} {day}")
-        book = self.settle()
+        book = self.book()
         self.buy_up_to(PARK, PARK_SHARE * book.equity, f"{why} {day}")
-        after = self.settle()
-        log(f"{why} {day}: after {after.describe()}")
+        log(f"{why} {day}: after {self.book().describe()}")
 
     # -- one step of the schedule
 
@@ -486,9 +523,15 @@ class Harborline:
             start = self.book().equity
             self.state.set_day(day, phase="in", start_equity=str(start), entered_at=moment.isoformat())
             self.go_levered(day)
+            self.state.set_day(day, built="yes")
             return
 
         if phase == "in":
+            if self.state.days[day].get("built") != "yes" and moment < flat_time:
+                # an entry cut short (a crash or a restart mid-entry): finish building the book
+                self.go_levered(day)
+                self.state.set_day(day, built="yes")
+                return
             if moment >= flat_time:
                 self.go_parked(day, "close")
                 self.state.set_day(day, phase="done")
